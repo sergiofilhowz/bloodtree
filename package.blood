@@ -1,6 +1,6 @@
 Package {
     name: "bloodtree"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "bloodtree.main"
     toolchain: "0.0.23"
     ffi: Ffi { symbols: ["clonefile", "statfs", "open", "ioctl", "close", "GetVolumeInformationW", "CopyFileW"] }

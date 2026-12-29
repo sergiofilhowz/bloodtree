@@ -883,7 +883,7 @@ fn kept(name: str, keep: Vec<str>) -> bool {
 
 // ---------------------------------------------------------------- command line
 
-priv const VERSION: str = "0.2.0"
+priv const VERSION: str = "0.3.0"
 
 fn help() -> str {
     let rows = [

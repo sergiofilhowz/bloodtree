@@ -12,7 +12,7 @@ description: Make, list and remove git worktrees that share disk blocks with the
 
 # bloodtree
 
-A worktree made by bloodtree is an ordinary git worktree whose files are copy-on-write clones: it costs almost no disk, and it is born
+On a disk with reflinks, bloodtree makes an ordinary git worktree whose files are copy-on-write clones: it costs almost no disk, and it is born
 with what git ignores (node_modules, target, .env). Writing in it never changes the main folder.
 
 - `bloodtree new <name> [base]` makes the branch and the folder, and prints only the path: `cd "$(bloodtree new fix-login)"`.
@@ -26,7 +26,12 @@ with what git ignores (node_modules, target, .env). Writing in it never changes 
 Python environments, CMake folders and SwiftPM's `.build` don't come along, because they remember their old path: make them again.
 Neither does what `bloodtree.skip` names. For a file that only one copy may use, like a database with writes still to send, run
 `git config --add bloodtree.skip '<path or pattern>'` before `new`, which says when a rule matches nothing.
-If the disk can't share blocks, `new` refuses. Tell the user before falling back to `git worktree add`, which is a full copy.
+If the disk can't share blocks and no build overlay is configured, `new` refuses. Tell the user before falling back to `git worktree add`, which is a full copy.
+
+On Linux such a disk may have a build overlay instead, when the user set `bloodtree.overlaySeed`. Then `new` says so on standard error,
+and the worktree is a plain checkout: nothing that git ignores comes along (no node_modules, no .env), and `new` names what is missing.
+Install or copy what the work needs. Build with `build=$$(bloodtree overlay) && CARGO_BUILD_BUILD_DIR="$$build" cargo build`, and remove the worktree with
+`bloodtree rm`: `git worktree remove` leaves the overlay mounted.
 
 <!-- Written by bloodtree setup; bloodtree setup --undo removes it. -->
 """

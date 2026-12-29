@@ -462,3 +462,8 @@ test "sync mirrors by cloning, touches only what changed and never the source" {
         temp.close()?
     }
 }
+
+test "the name of a folder, also at the top of the disk" {
+    assert leaf("/foo") == "foo"
+    assert leaf("/a/b") == "b"
+}

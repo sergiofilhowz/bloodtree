@@ -123,16 +123,18 @@ fn clone(from: str, to: str) -> bool needs { Machine } fails { Failed } {
 fn clone_linux(from: str, to: str, mode: u32) -> bool needs { Machine } fails { Failed } {
     let source_path = cstr(from)?
     let target_path = cstr(to)?
+    let made = false
     try {
         let source = Disk.open(source_path, 0o2000000, 0)? // O_RDONLY | O_CLOEXEC
         defer { let _ = Disk.close(source) }
         let target = Disk.open(target_path, 0o2000301, mode)? // O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+        made = true
         defer { let _ = Disk.close(target) }
         let _ = Disk.ioctl(target, 0x40049409, source)? // FICLONE
         true
     } catch {
         std.os.Errno { code } => {
-            let _ = try std.sys.Fs.remove(to)
+            if made { let _ = try std.sys.Fs.remove(to) }
             if code == 18 || code == 22 || code == 25 || code == 38 || code == 95 { return false } // EXDEV, EINVAL, ENOTTY, ENOSYS, EOPNOTSUPP
             fail Failed { why: "$from was not cloned (errno $code)" }
         },
@@ -233,7 +235,7 @@ fn skipped(main: str, dir: str) -> Skip needs { Machine } fails { Failed } {
 
 fn parent(path: str) -> str { std.path.parent(path) ?? "" }
 
-fn leaf(path: str) -> str { path[parent(path).len() + 1..path.len()].clone() }
+fn leaf(path: str) -> str { std.path.file_name(path) ?? path.clone() }
 
 /// Where the worktrees go: beside the main folder, because tools that look for settings in the folders above would find the
 /// main folder's from inside it. `git config bloodtree.dir` picks another place, relative to the main folder.
@@ -286,12 +288,16 @@ fn add_weight(theirs: str, ours: str, mut weight: Weight) needs { Machine } {
 /// that matched nothing: a typo there would bring along what the user wanted out.
 pub struct Carried { along: Vec<str> = [], left: Vec<(str, str)> = [], idle: Vec<str> = [] }
 
-pub struct Grown { path: str, from: str, commit: str, carried: Carried }
+pub struct Grown { path: str, from: str, commit: str, carried: Carried, build: Option<str> = .None }
 
 priv const OLD_PATH: str = "it remembers its old path"
 priv const SKIP: str = "bloodtree.skip"
 
 pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fails { Failed } {
+    grow(exe, name, base, .None)?
+}
+
+fn grow(exe: str, name: str, base: Option<str>, requested: Option<str>) -> Grown needs { Machine } fails { Failed } {
     let all = trees(".")?
     let main = all[0].path.clone()
     let ok = !name.is_empty() && !name.starts_with(".") && !name.starts_with("-")
@@ -302,11 +308,18 @@ pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fa
     let dir = home_of_trees(main)
     let path = "$dir/$name"
     if exists(path) { fail Failed { why: "$path already exists." } }
+    let configured = overlay_seed(main)
+    if configured is .Some(seed) { check_overlay_home(dir, seed)? }
+    if requested is .Some(seed) { check_overlay_home(dir, seed)? }
     io(try std.sys.Fs.make_dir_all(dir))?
-    if !shares(main, dir, name)? {
-        let why = no_share(main, dir, all)?
-        tidy(dir)
-        fail Failed { why }
+    let overlay = requested.clone()
+    if overlay is .None && !shares(main, dir, name)? {
+        overlay = configured
+        if overlay is .None {
+            let why = no_share(main, dir, all)?
+            tidy(dir)
+            fail Failed { why }
+        }
     }
     let known = (try git(main, ["rev-parse", "-q", "--verify", "refs/heads/$name"])).is_ok()
     let from = base ?? if known { name.clone() } else if all[0].branch.is_empty() { "HEAD" } else { all[0].branch.clone() }
@@ -329,10 +342,19 @@ pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fa
         },
     }
     try {
-        fill(main, path)?
-        let carried = carry(main, path, all)?
+        // The overlay covers only a frozen build directory. Git owns the checkout.
+        let carried = if overlay is .Some(_) {
+            git(path, ["read-tree", "--no-recurse-submodules", "--reset", "-u", "HEAD"])?
+            no_way_in(main, path)?
+            stays(main, path, all)?
+        } else {
+            fill(main, path)?
+            carry(main, path, all)?
+        }
         watch(exe, main, path)?
-        Grown { path: path.clone(), from: from.clone(), commit: git(path, ["rev-parse", "--short", "HEAD"])?.trim().clone(), carried }
+        let commit = git(path, ["rev-parse", "--short", "HEAD"])?.trim().clone()
+        let build: Option<str> = if overlay is .Some(_) { .Some(build_overlay(path, overlay, true)?) } else { .None }
+        Grown { path: path.clone(), from: from.clone(), commit, carried, build }
     } catch {
         Failed { why } => {
             let _ = try git(main, ["worktree", "remove", "--force", "--force", path.clone()])
@@ -345,8 +367,7 @@ pub fn new(exe: str, name: str, base: Option<str>) -> Grown needs { Machine } fa
 
 /// Whether `dir` can hold clones of the main folder's files: tries one.
 fn shares(main: str, dir: str, name: str) -> bool needs { Machine } fails { Failed } {
-    let probe = "$dir/.bloodtree-$name"
-    let _ = try std.sys.Fs.remove(probe)
+    let probe = "$dir/.bloodtree-$name-${std.sys.Clock.now()}"
     let shared = clone("${git_dir(main)?}/HEAD", probe)?
     let _ = try std.sys.Fs.remove(probe)
     shared
@@ -362,7 +383,9 @@ fn no_share(main: str, dir: str, all: Vec<Tree>) -> str needs { Machine } fails 
         if !within(entry, skip) && !holds_tree(all, "$main/$entry") && !moves_badly("$main/$entry") { add_weight("", "$main/$entry", mut weight) }
     }
     let full = "A bloodtree here would be a full ${size(weight.all)} copy."
-    let instead = dim("git worktree add still works, at full size")
+    let instead = if std.os.target() is .Linux {
+        dim("For automatic build overlays, set git config --local bloodtree.overlaySeed /path/to/frozen-build")
+    } else { dim("git worktree add still works, at full size") }
     if here.dev != there.dev {
         return "${bold("Two disks can't share blocks")} (${short(main)} and ${short(dir)}), so nothing was made.\n\n  $full\n\n  $instead"
     }
@@ -387,9 +410,7 @@ fn fill(main: str, path: str) needs { Machine } fails { Failed } {
     }
     let _ = git(path, ["status", "--porcelain"])? // compares contents and notes in the index what is already right
     git(path, ["reset", "-q", "--hard"])?
-    if way_in(main, path, path)? is .Some(link) {
-        fail Failed { why: "The link $link leads into the main folder: writing through it would change the original." }
-    }
+    no_way_in(main, path)?
 }
 
 /// Clones the main folder's ignored files that the worktree doesn't have.
@@ -430,6 +451,18 @@ fn carry(main: str, path: str, all: Vec<Tree>) -> Carried needs { Machine } fail
     carried
 }
 
+/// What the main folder's checkout has and one with an overlay doesn't get: all that git ignores.
+fn stays(main: str, path: str, all: Vec<Tree>) -> Carried needs { Machine } fails { Failed } {
+    let skip = skipped(main, main)?
+    let carried = Carried { idle: skip.idle.clone() }
+    for entry in ignored(main)? {
+        let from = "$main/$entry"
+        if inside(path, from) || holds_tree(all, from) || within(entry, skip.paths) || exists("$path/$entry") { continue }
+        carried.left.push((entry.clone(), "an overlay takes only the build"))
+    }
+    carried
+}
+
 fn holds_tree(all: Vec<Tree>, folder: str) -> bool { all.view_of()[1..all.len()].any({ tree => inside(tree.path, folder) }) }
 
 /// A CMake folder, a SwiftPM build or a Python environment: they write down where they are, and fail or act on the main folder
@@ -447,6 +480,12 @@ fn way_in(main: str, path: str, folder: str) -> Option<str> needs { Machine } fa
         if inside(target, real_main) && !inside(target, real_path) { return .Some(link[path.len() + 1..link.len()].clone()) }
     }
     .None
+}
+
+fn no_way_in(main: str, path: str) needs { Machine } fails { Failed } {
+    if way_in(main, path, path)? is .Some(link) {
+        fail Failed { why: "The link $link leads into the main folder: writing through it would change the original." }
+    }
 }
 
 fn links(folder: str) -> Vec<str> needs { Machine } fails { Failed } {
@@ -475,7 +514,11 @@ pub fn adopt(exe: str, dir: str, hook: bool) -> Option<Grown> needs { Machine } 
     let said = try git(dir, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"])
     let .Ok(said) = said else { return .None }
     let dirs = said.lines()
-    if dirs.len() < 3 || dirs[0] == dirs[1] || exists("${dirs[0]}/$TOUCHED") { return .None }
+    if dirs.len() < 3 || dirs[0] == dirs[1] { return .None }
+    // Reopen the original layer after a reboot even if the default changed.
+    let laid = std.os.target() is .Linux && exists("${dirs[0]}/$OVERLAY")
+    if laid { let _ = build_overlay(dirs[2], .None, false)? }
+    if exists("${dirs[0]}/$TOUCHED") { return .None }
     // One at a time: the git hook and the agent's may both arrive.
     let lock = std.os.lock_file("${dirs[0]}/bloodtree.lock") ?? return .None
     defer std.os.close_quiet(move lock)
@@ -484,6 +527,15 @@ pub fn adopt(exe: str, dir: str, hook: bool) -> Option<Grown> needs { Machine } 
     let all = trees(path)?
     let main = all[0].path.clone()
     if !shares(main, path, "adopt")? {
+        let seed = overlay_seed(main)
+        if laid || seed is .Some(_) {
+            let build = build_overlay(path, if laid { .None } else { seed }, false)?
+            watch(exe, main, path)?
+            return .Some(Grown {
+                path: path.clone(), from: trunk(all[0]), commit: git(path, ["rev-parse", "--short", "HEAD"])?.trim().clone(),
+                carried: stays(main, path, all)?, build: .Some(build),
+            })
+        }
         if hook { return .None }
         fail Failed { why: no_share(main, path, all)? }
     }
@@ -573,7 +625,8 @@ fn remember(tree: str, touched: Vec<str>) needs { Machine } fails { Failed } {
     let dir = git_dir(tree)?
     let copy = "$dir/bloodtree.index"
     if exists(copy) { io(try std.sys.Fs.remove(copy))? }
-    must_clone("$dir/index", copy)?
+    // A private index snapshot also works on ext4, where reflinks are unavailable.
+    if !clone("$dir/index", copy)? { let _ = io(try std.sys.Fs.copy_file_with("$dir/index", copy, std.sys.CopyOptions {}))? }
     io(try std.sys.write_text("$dir/$TOUCHED", std.text.join(touched, "\0")))?
 }
 
@@ -725,10 +778,12 @@ fn losses(main: str, tree: Tree) -> Vec<str> needs { Machine } fails { Failed } 
     let only = git(tree.path, ["rev-list", "--count", "HEAD", "--not", "--remotes", others, "--branches"])?.trim().clone()
     if only != "0" { found.push(if only == "1" { "1 commit that exists nowhere else" } else { "$only commits that exist nowhere else" }) }
     let skip = skipped(main, tree.path)?.paths
+    // An overlay never brings ignored files from main. Even a matching folder can hold unique work.
+    let overlay = std.os.target() is .Linux && exists("${git_dir(tree.path)?}/$OVERLAY")
     for entry in ignored(tree.path)? {
         // ponytail: a folder that both have is a cache for us; a file of yours that landed in one goes unnoticed.
         let stat = io(try std.sys.Fs.stat("${tree.path}/$entry"))?
-        let known = exists("$main/$entry") && !within(entry, skip) && (!(stat.kind is .File) || same("$main/$entry", stat))
+        let known = !overlay && exists("$main/$entry") && !within(entry, skip) && (!(stat.kind is .File) || same("$main/$entry", stat))
         if !known {
             if !entry.ends_with(".DS_Store") { found.push("$entry, ignored by git and only here") }
             continue
@@ -758,8 +813,12 @@ pub fn rm(name: str, force: bool) needs { Machine } fails { Failed } {
         }
     }
     let back = if there { weigh(main, tree.path).fresh } else { 0 }
-    // git checks that it is a worktree of this repository, and removes links without following them.
-    git(main, ["worktree", "remove", "--force", "--force", tree.path.clone()])?
+    if std.os.target() is .Linux {
+        remove_with_overlay(main, tree.path, force)?
+    } else {
+        // git checks that it is a worktree of this repository, and removes links without following them.
+        git(main, ["worktree", "remove", "--force", "--force", tree.path.clone()])?
+    }
     if parent(tree.path) == home_of_trees(main) { tidy(parent(tree.path)) }
     let branch = if tree.branch.is_empty() { "" } else { "\nThe git branch ${bold(tree.branch)} is still there." }
     show(.Stump, "${bold(leaf(tree.path))} is cut. ${size(back)} came back.$branch")?
@@ -829,6 +888,8 @@ priv const VERSION: str = "0.2.0"
 fn help() -> str {
     let rows = [
         ("new    ", "<name> [base]   grow a worktree"),
+        ("overlay", " [seed]         mount a build cache, on Linux"),
+        ("unmount", "                detach that build cache"),
         ("list   ", "                every branch on this trunk"),
         ("status ", "                what changed in this one"),
         ("rm     ", "<name>          cut it off, the git branch stays"),
@@ -842,18 +903,21 @@ fn help() -> str {
 
 /// The picture of a worktree that just grew. `since`: when the command started.
 fn portrait(grown: Grown, since: u64) -> str needs { Machine } fails { Failed } {
+    if grown.build is .Some(dir) {
+        return "Build overlay mounted. Use CARGO_BUILD_BUILD_DIR=${quoted(dir)} cargo build"
+    }
     let weight = weigh(trees(grown.path)?[0].path, grown.path)
     let tenths = (std.sys.Clock.now() - since) / 100_000_000
     let text = "${red("●")} ${bold(leaf(grown.path))} grew from ${grown.from} at ${grown.commit}
 
   ${green(size(weight.all - weight.fresh))} shared, ${green(size(weight.fresh))} new on disk, ${tenths / 10}.${tenths % 10} s"
-    if !grown.carried.along.is_empty() { text.push("\n\n  came along   ${fit(grown.carried.along)}") }
+    if !grown.carried.along.is_empty() { text.push("\n\n  came along   ${fit(grown.carried.along, 42)}") }
     let reasons: Vec<str> = []
     for (_, why) in grown.carried.left { if !reasons.contains(why) { reasons.push(why.clone()) } }
     for i in 0..reasons.len() {
         let these = [name.clone() for (name, why) in grown.carried.left if why == reasons[i]]
         let label = if i == 0 { "left behind  " } else { "             " }
-        text.push("${if i == 0 && grown.carried.along.is_empty() { "\n\n" } else { "\n" }}  $label${fit(these)} ${dim("(${reasons[i]})")}")
+        text.push("${if i == 0 && grown.carried.along.is_empty() { "\n\n" } else { "\n" }}  $label${fit(these, 42)} ${dim("(${reasons[i]})")}")
     }
     text
 }
@@ -862,11 +926,19 @@ fn warn_idle(grown: Grown) needs { Machine } {
     for rule in grown.carried.idle { std.sys.Stdio.eprintln("bloodtree.skip: nothing in the main folder matches $rule") }
 }
 
-/// Names side by side in 42 columns, and how many more there are.
-fn fit(names: Vec<str>) -> str {
+/// Whoever expects a bloodtree must know what an overlay is not, above all a script, which reads only the path.
+fn warn_overlay(grown: Grown) needs { Machine } {
+    let .Some(dir) = grown.build else { return }
+    if !watched() { std.sys.Stdio.eprintln("Build overlay mounted. Use CARGO_BUILD_BUILD_DIR=${quoted(dir)} cargo build") }
+    let names = [name.clone() for (name, _) in grown.carried.left]
+    if !names.is_empty() { std.sys.Stdio.eprintln("Not in this worktree, only in the main folder: ${fit(names, 400)}") }
+}
+
+/// Names side by side in `wide` columns, and how many more there are.
+fn fit(names: Vec<str>, wide: u64) -> str {
     let out = names[0].clone()
     for i in 1..names.len() {
-        if long(out) + 2 + long(names[i]) > 42 { return "$out  +${names.len() - i}" }
+        if long(out) + 2 + long(names[i]) > wide { return "$out  +${names.len() - i}" }
         out.push("  ${names[i]}")
     }
     out
@@ -904,10 +976,19 @@ fn run(args: Vec<str>) needs { Machine } fails { Failed } {
         show(.Tree, help())?
     } else if verb == "--version" && n == 1 {
         say("bloodtree $VERSION")?
-    } else if verb == "new" && (n == 2 || n == 3) {
-        let grown = new(myself()?, args[1], if n == 3 { .Some(args[2].clone()) } else { .None })?
-        if watched() { show(.Tree, "${portrait(grown, since)?}\n\n  ${bold("cd ${typed(grown.path)?}")}")? } else { say(grown.path)? }
+    } else if verb == "new" && (n == 2 || n == 3 || (n == 4 || n == 5) && args[n - 2] == "--overlay") {
+        if n == 3 && args[2] == "--overlay" { fail Failed { why: "Give --overlay a frozen build directory." } }
+        let seed: Option<str> = if n >= 4 { .Some(args[n - 1].clone()) } else { .None }
+        let grown = grow(myself()?, args[1], if n == 3 || n == 5 { .Some(args[2].clone()) } else { .None }, seed)?
+        if watched() && grown.build is .Some(dir) {
+            say("cd ${typed(grown.path)?}\nCARGO_BUILD_BUILD_DIR=${quoted(dir)} cargo build")?
+        } else if watched() { show(.Tree, "${portrait(grown, since)?}\n\n  ${bold("cd ${typed(grown.path)?}")}")? } else { say(grown.path)? }
         warn_idle(grown)
+        warn_overlay(grown)
+    } else if verb == "overlay" && (n == 1 || n == 2) {
+        say(build_overlay(".", if n == 2 { .Some(args[1].clone()) } else { .None }, false)?)?
+    } else if verb == "unmount" && n == 1 {
+        if detach_overlay(".")? is .None { fail Failed { why: "This worktree has no overlay." } }
     } else if verb == "list" && n == 1 {
         list()?
     } else if verb == "status" && n == 1 {
@@ -918,6 +999,7 @@ fn run(args: Vec<str>) needs { Machine } fails { Failed } {
         if adopt(myself()?, ".", false)? is .Some(grown) {
             if watched() { show(.Tree, portrait(grown, since)?)? }
             warn_idle(grown)
+            warn_overlay(grown)
         }
     } else if verb == "adopt" && n == 2 && args[1] == "--hook" {
         let _ = try adopt(myself()?, agent_dir(), true) // whatever goes wrong, the worktree stays a plain one

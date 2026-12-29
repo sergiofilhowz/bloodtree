@@ -43,7 +43,7 @@ jobs:
         with: { persist-credentials: false, ref: "${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || '' }}" }
       - run: sh ci/tools.sh blood zig
       - run: ./dist.sh ${{ matrix.system }}
-      - name: Btrfs shares, ext4 doesn't (edge has the git 2.54 the hooks need)
+      - name: Btrfs shares, ext4 doesn't and takes overlays (edge has the git 2.54 the hooks need)
         if: matrix.system == 'linux'
         run: docker run --rm --privileged -v "$PWD":/b alpine:edge sh /b/smoke-linux.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
